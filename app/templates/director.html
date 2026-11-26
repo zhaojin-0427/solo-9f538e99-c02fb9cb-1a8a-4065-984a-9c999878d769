@@ -25,6 +25,26 @@
   #events { margin-top: 18px; font: 12px/1.7 monospace; color: #555; }
   #events div { border-bottom: 1px dashed #eee; }
   a { color: #36c; }
+  #auditBox { border: 1px solid #ccc; border-radius: 8px; padding: 14px 16px; margin: 18px 0; }
+  #auditBox h2 { font-size: 16px; margin: 0 0 8px; }
+  .tl { display: flex; width: 100%; height: 34px; border-radius: 6px; overflow: hidden;
+        border: 1px solid #bbb; margin: 8px 0 4px; background: #f6f6f6; }
+  .seg { display: flex; align-items: center; justify-content: center; overflow: hidden;
+         font: 11px/1.2 sans-serif; color: #222; white-space: nowrap; box-sizing: border-box;
+         min-width: 2px; border-right: 1px solid rgba(0,0,0,.15); }
+  .seg.text { background: #b7e6b7; }
+  .seg.blank { background: #d9e2f5; }
+  .seg.pending { background: repeating-linear-gradient(45deg,#f3d38d,#f3d38d 6px,#ffe9bd 6px,#ffe9bd 12px); }
+  .legend { font-size: 12px; color: #555; }
+  .legend span { display: inline-block; width: 12px; height: 12px; border-radius: 3px;
+                 vertical-align: -1px; margin: 0 4px 0 12px; border: 1px solid #aaa; }
+  .rows { margin-top: 8px; font-size: 13px; }
+  .rows div { padding: 3px 0; border-bottom: 1px dashed #eee; }
+  .tag { padding: 1px 7px; border-radius: 9px; font-size: 12px; }
+  .tag.text { background: #b7e6b7; } .tag.blank { background: #d9e2f5; }
+  .tag.pending { background: #f3d38d; }
+  .hist { margin-top: 10px; font-size: 12px; color: #666; }
+  .hist summary { cursor: pointer; font-weight: 600; }
 </style>
 </head>
 <body>
@@ -53,6 +73,17 @@
   <tbody id="rows"></tbody>
 </table>
 
+<div id="auditBox">
+  <h2>实播核对
+    <button id="btnAuditStart" style="margin-left:10px">开始核对</button>
+    <button id="btnAuditEnd" disabled>结束核对</button>
+    <span id="auditStatus" class="pill gray" style="margin-left:8px">未开始</span>
+    <span id="auditErr" style="color:#c00;font-size:13px;margin-left:8px"></span>
+  </h2>
+  <div id="auditView"></div>
+  <details class="hist" id="auditHist"><summary>历史核对</summary><div id="auditHistBody"></div></details>
+</div>
+
 <div id="events"></div>
 
 <script>
@@ -64,6 +95,13 @@
   var elScreen = document.getElementById("screen");
   var elEvents = document.getElementById("events");
   var btnStart = document.getElementById("btnStart");
+  var btnAuditStart = document.getElementById("btnAuditStart");
+  var btnAuditEnd = document.getElementById("btnAuditEnd");
+  var elAuditStatus = document.getElementById("auditStatus");
+  var elAuditErr = document.getElementById("auditErr");
+  var elAuditView = document.getElementById("auditView");
+  var elAuditHistBody = document.getElementById("auditHistBody");
+  var serverNow = null;
 
   function post(url, body) {
     return fetch(url, {
@@ -79,30 +117,6 @@
     if (s.playing)  return '<span class="badge b-play">播放中</span>';
     if (s.finished) return '<span class="badge b-fin">已播完</span>';
     return '<span class="badge b-wait">待播</span>';
-  }
-
-  function refresh() {
-    fetch("/api/state").then(function (r) { return r.json(); }).then(function (st) {
-      elBcast.textContent = st.started ? ("已开播 " + st.elapsed.toFixed(1) + "s") : "未开播";
-      elBcast.className = "pill " + (st.started ? "green" : "gray");
-      elScreen.textContent = st.screen_online ? "投屏在线" : "投屏离线";
-      elScreen.className = "pill " + (st.screen_online ? "green" : "red");
-      btnStart.disabled = st.started;
-
-      elRows.innerHTML = st.subtitles.map(function (s) {
-        var canRevoke = s.status === "scheduled" && !s.finished;
-        return "<tr><td>" + s.id + "</td><td>" + s.start + " – " + s.end + "</td><td>" +
-          escapeHtml(s.text) + "</td><td>" + statusBadge(s) + "</td><td>" +
-          (s.license_remaining > 0 ? s.license_remaining.toFixed(1) + "s" : "—") + "</td><td>" +
-          (canRevoke ? '<button data-revoke="' + s.id + '">撤下</button>' : "") +
-          "</td></tr>";
-      }).join("");
-
-      elEvents.innerHTML = "<b>事件</b>" + st.events.map(function (e) {
-        var ago = Math.max(0, st.now - e.t).toFixed(0);
-        return "<div>" + ago + "s 前 · " + escapeHtml(e.msg) + "</div>";
-      }).join("");
-    });
   }
 
   function escapeHtml(t) {
@@ -140,8 +154,123 @@
     if (id) post("/api/subtitles/" + id + "/revoke").then(refresh);
   });
 
+  // ---------------- 实播核对 ----------------
+
+  function fmtClock(epoch, bs) {
+    if (epoch === null || epoch === undefined || bs === null || bs === undefined) return "-";
+    return (epoch - bs).toFixed(1) + "s";
+  }
+
+  function renderTimeline(audit) {
+    if (!audit) {
+      return '<div class="legend" style="margin:6px 0">暂无核对数据。开播后点「开始核对」，投屏页的实播画面会按时间汇总到这里。</div>';
+    }
+    var bs = audit.broadcast_start;
+    var endAt = audit.ended_at || serverNow;
+    var span = Math.max(0.001, endAt - audit.started_at);
+    var bars = audit.timeline.map(function (t) {
+      var pct = ((t.end - t.start) / span * 100).toFixed(2);
+      var label = t.kind === "text" ? escapeHtml(t.text) : (t.kind === "blank" ? "空屏" : "待查");
+      return '<div class="seg ' + t.kind + '" style="flex:0 0 ' + pct + '%" title="' +
+        fmtClock(t.start, bs) + " – " + fmtClock(t.end, bs) + " · " + label + '">' +
+        (pct > 6 ? label : "") + "</div>";
+    }).join("");
+    var rows = audit.timeline.map(function (t) {
+      var label = t.kind === "text" ? escapeHtml(t.text) : (t.kind === "blank" ? "空屏" : "待查（缺少投屏记录）");
+      return "<div><span class='tag " + t.kind + "'>" +
+        ({ text: "实播文字", blank: "已确认空屏", pending: "待查" })[t.kind] +
+        "</span> " + fmtClock(t.start, bs) + " – " + fmtClock(t.end, bs) +
+        " &nbsp;<b>" + label + "</b></div>";
+    }).join("");
+    return '<div class="legend">按开播后时间（共 ' + span.toFixed(1) + ' 秒）：' +
+      '<span style="background:#b7e6b7"></span>实播文字' +
+      '<span style="background:#d9e2f5"></span>已确认空屏' +
+      '<span style="background:#f3d38d"></span>待查时段</div>' +
+      '<div class="tl">' + bars + "</div>" +
+      '<div class="legend">投屏页面会话：' +
+        (audit.screen_page_sessions.length ? audit.screen_page_sessions.map(function (s) {
+          return s.slice(0, 8);
+        }).join("、") : "（暂无上报）") +
+        "；画面记录 " + audit.counts.records + " 段</div>" +
+      '<div class="rows">' + rows + "</div>";
+  }
+
+  function refreshAudit() {
+    fetch("/api/audit").then(function (r) { return r.json(); }).then(function (data) {
+      var a = data.active;
+      btnAuditStart.disabled = !!a || !stStarted;
+      btnAuditEnd.disabled = !a;
+      if (a) {
+        elAuditStatus.textContent = "核对进行中 " +
+          fmtClock(serverNow, a.broadcast_start) + " 起";
+        elAuditStatus.className = "pill green";
+      } else if (data.history.length) {
+        var last = data.history[0];
+        elAuditStatus.textContent = "上次核对已结束（" + last.counts.pending + " 段待查）";
+        elAuditStatus.className = "pill gray";
+      } else {
+        elAuditStatus.textContent = "未开始";
+        elAuditStatus.className = "pill gray";
+      }
+      elAuditView.innerHTML = renderTimeline(a || data.history[0] || null);
+      elAuditHistBody.innerHTML = data.history.map(function (h) {
+        return "<div>核对 " + h.audit_id.slice(0, 8) + "：" +
+          fmtClock(h.started_at, h.broadcast_start) + " – " + fmtClock(h.ended_at, h.broadcast_start) +
+          "，文字 " + h.counts.text + " 段 / 空屏 " + h.counts.blank +
+          " 段 / 待查 " + h.counts.pending + " 段</div>";
+      }).join("");
+    });
+  }
+
+  var stStarted = false;
+  function refresh() {
+    fetch("/api/state").then(function (r) { return r.json(); }).then(function (st) {
+      serverNow = st.now;
+      stStarted = st.started;
+      elBcast.textContent = st.started ? ("已开播 " + st.elapsed.toFixed(1) + "s") : "未开播";
+      elBcast.className = "pill " + (st.started ? "green" : "gray");
+      elScreen.textContent = st.screen_online ? "投屏在线" : "投屏离线";
+      elScreen.className = "pill " + (st.screen_online ? "green" : "red");
+      btnStart.disabled = st.started;
+      if (!st.audit_active) { btnAuditEnd.disabled = true; }
+      btnAuditStart.disabled = st.audit_active || !st.started;
+
+      elRows.innerHTML = st.subtitles.map(function (s) {
+        var canRevoke = s.status === "scheduled" && !s.finished;
+        return "<tr><td>" + s.id + "</td><td>" + s.start + " – " + s.end + "</td><td>" +
+          escapeHtml(s.text) + "</td><td>" + statusBadge(s) + "</td><td>" +
+          (s.license_remaining > 0 ? s.license_remaining.toFixed(1) + "s" : "—") + "</td><td>" +
+          (canRevoke ? '<button data-revoke="' + s.id + '">撤下</button>' : "") +
+          "</td></tr>";
+      }).join("");
+
+      elEvents.innerHTML = "<b>事件</b>" + st.events.map(function (e) {
+        var ago = Math.max(0, st.now - e.t).toFixed(0);
+        return "<div>" + ago + "s 前 · " + escapeHtml(e.msg) + "</div>";
+      }).join("");
+    });
+  }
+
+  btnAuditStart.onclick = function () {
+    elAuditErr.textContent = "";
+    post("/api/audit/start").then(function (r) {
+      if (!r.ok) elAuditErr.textContent = r.body.error || "开始核对失败";
+      refreshAudit();
+    });
+  };
+  btnAuditEnd.onclick = function () {
+    elAuditErr.textContent = "";
+    // 投屏掉线也可立即结束：服务端按已有记录结算，缺口标待查
+    post("/api/audit/end").then(function (r) {
+      if (!r.ok) elAuditErr.textContent = r.body.error || "结束核对失败";
+      refreshAudit();
+    });
+  };
+
   setInterval(refresh, 1000);
+  setInterval(refreshAudit, 1000);
   refresh();
+  refreshAudit();
 })();
 </script>
 </body>

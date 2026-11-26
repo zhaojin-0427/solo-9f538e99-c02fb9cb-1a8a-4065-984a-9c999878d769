@@ -27,6 +27,8 @@
   #hud .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 4px; }
   #hud .on  { background: #2ecc40; } #hud .off { background: #ff4136; }
   #hud button { font: 12px monospace; margin-left: 6px; cursor: pointer; }
+  #hud #auditText { display: block; margin-top: 2px; color: #8cf; }
+  #hud #queueText { display: block; margin-top: 2px; color: #fc6; }
   #debug {
     position: fixed; top: 8px; left: 10px; z-index: 10; max-width: 44vw;
     font: 12px/1.5 monospace; color: #9f9; white-space: pre-wrap; display: none;
@@ -40,6 +42,8 @@
   <span><span id="dot" class="dot on"></span><span id="connText">在线</span></span>
   <button id="btnNet">模拟掉线</button>
   <button id="btnDebug">调试</button>
+  <span id="auditText">核对：未开始</span>
+  <span id="queueText">待上报：0 段</span>
 </div>
 <div id="debug"></div>
 
@@ -48,15 +52,24 @@
 (function () {
   "use strict";
   var player = ScreenLogic.createPlayer();
+  // 每次打开投屏页生成新的页面会话；刷新后从新页面的首次绘制重新记录
+  var pageSession = ScreenLogic.newPageSession();
+  var recorder = ScreenLogic.createRecorder(pageSession);
   var clockOffset = 0;          // 服务器时钟 - 本地时钟
   var simulatedOffline = false; // 网页模拟掉线：完全停止请求
   var lastFetchOk = true;
+  var auditActive = false;      // 服务端是否有进行中的核对
+  var auditEndedAt = null;      // 最近感知到的核对结束时刻（服务器时钟）
+  var auditClosed = false;      // 本次核对的开放段是否已封口；新核对开始后复位
+  var reporting = false;
 
   var elSub = document.getElementById("subtitle");
   var elStandby = document.getElementById("standby");
   var elDot = document.getElementById("dot");
   var elConn = document.getElementById("connText");
   var elDebug = document.getElementById("debug");
+  var elAudit = document.getElementById("auditText");
+  var elQueue = document.getElementById("queueText");
   var btnNet = document.getElementById("btnNet");
   var btnDebug = document.getElementById("btnDebug");
 
@@ -72,22 +85,73 @@
       toAck.forEach(function (id) {
         fetch("/api/subtitles/" + id + "/ack", { method: "POST" }).catch(function () {});
       });
+      // 跟踪核对会话状态（掉线时以最后感知为准继续记录）
+      if (resp.audit) {
+        if (resp.audit.ended_at === null) {
+          auditActive = true;
+          auditClosed = false; // 新一次核对开始：恢复记录
+        } else {
+          auditActive = false;
+          auditEndedAt = resp.audit.ended_at;
+        }
+      } else {
+        auditActive = false;
+      }
+      reportQueue(); // 在线时每秒上报；重连后立即补报掉线期间的记录
     }).catch(function () { lastFetchOk = false; });
   }
 
+  function reportQueue() {
+    if (reporting || simulatedOffline) return;
+    var pending = ScreenLogic.flushQueue(recorder);
+    if (!pending.length) return;
+    reporting = true;
+    fetch("/api/audit/report", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ page_session: pageSession, records: pending })
+    }).then(function (r) {
+      if (r.ok) {
+        ScreenLogic.ackRecords(recorder, pending.map(function (s) { return s.rid; }));
+      } else {
+        ScreenLogic.requeue(recorder, pending); // 服务端拒绝：保留待重试
+      }
+    }).catch(function () {
+      ScreenLogic.requeue(recorder, pending);   // 掉线/失败：本地继续留存，重连补报
+    }).finally(function () { reporting = false; });
+  }
+
   function render() {
-    var cur = ScreenLogic.currentSubtitle(player, serverNow());
+    var now = serverNow();
+    var cur = ScreenLogic.currentSubtitle(player, now);
     elSub.textContent = cur ? cur.text : "";
     elStandby.style.display = (player.broadcastStart === null) ? "flex" : "none";
+
+    // 每次绘制都记录：只记录同一次页面打开内两次相邻绘制之间的画面，以前一次绘制为准。
+    // 仅在核对进行中（或投屏掉线、尚不知核对已结束）时记录；
+    // 感知到核对结束后把开放段按结束时刻封口，之后的绘制不再计入。
+    if (player.broadcastStart !== null && !auditClosed) {
+      ScreenLogic.recordDraw(recorder, now, cur);
+      // 稳定画面每秒在绘制时刻整段切割一次，保证在线时每秒都有完整段可上报
+      ScreenLogic.tickCut(recorder, now, 1.0);
+      if (!auditActive && auditEndedAt !== null) {
+        ScreenLogic.closeOpen(recorder, auditEndedAt);
+        auditClosed = true;
+      }
+    }
 
     var online = !simulatedOffline && lastFetchOk;
     elDot.className = "dot " + (online ? "on" : "off");
     elConn.textContent = simulatedOffline ? "模拟掉线" : (lastFetchOk ? "在线" : "连接失败");
+    elAudit.textContent = "核对：" + (auditActive ? "进行中" : (auditEndedAt !== null ? "已结束" : "未开始"));
+    elQueue.textContent = "待上报：" + (recorder.closed.length + (recorder.open ? 1 : 0)) + " 段";
 
     if (elDebug.style.display !== "none") {
-      var now = serverNow();
       var lines = [
+        "page_session: " + pageSession.slice(0, 8),
         "elapsed: " + (player.broadcastStart === null ? "-" : (now - player.broadcastStart).toFixed(1) + "s"),
+        "待上报段: " + recorder.closed.length +
+          (recorder.open ? "（开放段 " + recorder.open.kind + " 自 " + recorder.open.start.toFixed(1) + "）" : ""),
         "cache:"
       ];
       player.cache.forEach(function (s, id) {
@@ -102,13 +166,23 @@
   btnNet.onclick = function () {
     simulatedOffline = !simulatedOffline;
     btnNet.textContent = simulatedOffline ? "模拟重连" : "模拟掉线";
-    if (!simulatedOffline) prefetch(); // 重连：立即重新预取
+    if (!simulatedOffline) prefetch(); // 重连：立即重新预取并补报
   };
   btnDebug.onclick = function () {
     elDebug.style.display = (elDebug.style.display === "none") ? "block" : "none";
   };
 
-  setInterval(prefetch, 1000); // 在线时持续预取未来 5 秒字幕
+  // 关闭/刷新页面前尽力把缓存记录送出（服务端幂等，重复无害）
+  window.addEventListener("pagehide", function () {
+    var pending = ScreenLogic.flushQueue(recorder);
+    if (pending.length && navigator.sendBeacon) {
+      navigator.sendBeacon("/api/audit/report", new Blob([JSON.stringify({
+        page_session: pageSession, records: pending
+      })], { type: "application/json" }));
+    }
+  });
+
+  setInterval(prefetch, 1000); // 在线时持续预取未来 5 秒字幕，并每秒上报画面记录
   setInterval(render, 100);
   prefetch();
 })();

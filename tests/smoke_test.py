@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""端到端冒烟测试：模拟导播 + 投屏端，验证预取/许可/撤下/断线/重连语义。
+"""端到端冒烟测试：模拟导播 + 投屏端，验证预取/许可/撤下/断线/重连与实播核对语义。
 
-用法: python3 smoke_test.py [base_url]   默认 http://localhost:8000
-仅依赖标准库。全程约 25 秒（许可 5 秒到期需要真实等待）。
+用法: python3 -I smoke_test.py [base_url]   默认 http://localhost:8000
+仅依赖标准库。全程约 30 秒（许可 5 秒到期需要真实等待）。
 """
 import json
 import sys
@@ -126,6 +126,128 @@ req("POST", "/api/subtitles", {"start": 2, "end": 8, "text": "A"})
 check("首尾相接不算重叠(201)", req("POST", "/api/subtitles", {"start": 8, "end": 10, "text": "B"})[0] == 201)
 req("POST", "/api/subtitles/1/revoke")
 check("已撤下时段可复用(201)", req("POST", "/api/subtitles", {"start": 3, "end": 5, "text": "C"})[0] == 201)
+req("POST", "/api/reset")
+
+# 9. 实播核对：开始/结束、按记录结算时间线、待查缺口
+check("未开播不能开始核对(409)", req("POST", "/api/audit/start")[0] == 409)
+req("POST", "/api/subtitles", {"start": 2, "end": 8, "text": "第一条"})
+check("开播", req("POST", "/api/broadcast/start")[0] == 200)
+_, st = req("GET", "/api/state")
+_, a0 = req("POST", "/api/audit/start")
+check("开始核对(201)", "audit_id" in a0 and a0["ended_at"] is None)
+check("重复开始核对被拒(409)", req("POST", "/api/audit/start")[0] == 409)
+audit_id = a0["audit_id"]
+time.sleep(1.2)
+_, st = req("GET", "/api/state")
+t0 = st["now"]
+# 投屏页面会话 ps-1：空屏 [t0-1.0, t0)，文字"上屏甲" [t0, t0+1.0)
+rep = {"page_session": "ps-1", "records": [
+    {"rid": "1", "start": t0 - 1.0, "end": t0, "kind": "blank"},
+    {"rid": "2", "start": t0, "end": t0 + 1.0, "kind": "text", "text": "上屏甲"},
+]}
+code, r = req("POST", "/api/audit/report", rep)
+check("画面记录上报成功", code == 200 and r["duplicate"] == 0 and len(r["accepted"]) == 2)
+_, gmid = req("GET", "/api/audit")
+check("进行中核对的实时视图可结算", gmid["active"] is not None and
+      any(t["kind"] in ("text", "blank") for t in gmid["active"]["timeline"]))
+time.sleep(0.6)
+_, a1 = req("POST", "/api/audit/end")
+check("结束核对返回时间线", a1["audit_id"] == audit_id and a1["ended_at"] is not None)
+kinds = [t["kind"] for t in a1["timeline"]]
+check("时间线含已确认空屏", "blank" in kinds)
+check("时间线含实播文字", any(t["kind"] == "text" and t["text"] == "上屏甲" for t in a1["timeline"]))
+check("无记录时段标为待查", "pending" in kinds)
+check("待查区间数量与统计一致", a1["counts"]["pending"] == kinds.count("pending"))
+
+# 10. 重传幂等 + 乱序先到先得：已确认画面不被覆盖
+code, r = req("POST", "/api/audit/report", rep)  # 完全重传
+check("重传按记录 id 幂等去重", code == 200 and r["duplicate"] == 2 and r["accepted"] == [])
+# 乱序晚到：另一个页面会话声称同一时段是别的文字 → 只能补待查，不能覆盖
+rep_stale = {"page_session": "ps-9", "records": [
+    {"rid": "7", "start": t0, "end": t0 + 1.0, "kind": "text", "text": "乱序晚到"},
+]}
+code, r = req("POST", "/api/audit/report", rep_stale)
+check("乱序到达不覆盖已确认画面", code == 200 and r["accepted"] == [])
+_, g = req("GET", "/api/audit")
+view0 = g["history"][0]
+check("已确认文字保持原样", all(t.get("text") != "乱序晚到" for t in view0["timeline"]))
+
+# 11. 晚到记录只补核对起止之间的待查时段
+_, st = req("GET", "/api/state")
+now1 = st["now"]
+rep_late = {"page_session": "ps-1", "records": [
+    {"rid": "20", "start": now1 + 20, "end": now1 + 21, "kind": "text", "text": "核对外"},
+    {"rid": "21", "start": a1["started_at"] - 5, "end": a1["started_at"] + 0.2,
+     "kind": "text", "text": "跨开始边界"},
+]}
+code, r = req("POST", "/api/audit/report", rep_late)
+accepted_rids = {x["rid"] for x in r["accepted"]}
+check("核对起止之外的记录被忽略/裁剪", code == 200 and "20" not in accepted_rids and "21" in accepted_rids)
+_, g = req("GET", "/api/audit")
+view1 = g["history"][0]
+check("跨边界晚到记录只补进核对范围内的待查",
+      any(t["kind"] == "text" and t["text"] == "跨开始边界" and
+          t["start"] >= a1["started_at"] - 1e-9 for t in view1["timeline"]))
+check("起止之外的晚到文字没有进入时间线",
+      all(t.get("text") != "核对外" for t in view1["timeline"]))
+
+# 12. 投屏掉线时导播仍可结束核对并立即查看结果；重连后补报填补待查
+req("POST", "/api/reset")
+req("POST", "/api/subtitles", {"start": 2, "end": 40, "text": "长字幕"})
+req("POST", "/api/broadcast/start")
+_, a2 = req("POST", "/api/audit/start")
+time.sleep(0.8)
+# 投屏掉线：导播先结束核对（投屏没有任何上报）
+time.sleep(0.5)
+_, a3 = req("POST", "/api/audit/end")
+check("投屏掉线时仍可结束核对", a3["ended_at"] is not None)
+check("无上报时整段为待查", all(t["kind"] == "pending" for t in a3["timeline"]))
+# 投屏重连后补报掉线期间记录（起止之内）→ 填补待查，不产生新覆盖
+rep_back = {"page_session": "ps-2", "records": [
+    {"rid": "1", "start": a2["started_at"] + 0.1, "end": a3["ended_at"] - 0.1,
+     "kind": "text", "text": "补报文字"},
+]}
+code, r = req("POST", "/api/audit/report", rep_back)
+check("重连补报被受理并裁剪在核对范围内", code == 200 and len(r["accepted"]) == 1 and
+      r["accepted"][0]["start"] >= a2["started_at"] - 1e-9 and
+      r["accepted"][0]["end"] <= a3["ended_at"] + 1e-9)
+_, g = req("GET", "/api/audit")
+view2 = g["history"][0]
+check("补报后待查被实播文字填补", any(t["kind"] == "text" and t["text"] == "补报文字"
+                                  for t in view2["timeline"]))
+check("核对范围两端之外仍是待查", view2["timeline"][0]["kind"] == "pending" and
+      view2["timeline"][-1]["kind"] == "pending")
+
+# 13. 刷新 = 新页面会话：两段会话分别上报，缺口留待查
+req("POST", "/api/reset")
+req("POST", "/api/broadcast/start")
+_, a4 = req("POST", "/api/audit/start")
+_, st = req("GET", "/api/state")
+u = st["now"]
+req("POST", "/api/audit/report", {"page_session": "ps-old", "records": [
+    {"rid": "1", "start": u + 0.1, "end": u + 0.8, "kind": "blank"}]})
+req("POST", "/api/audit/report", {"page_session": "ps-new", "records": [
+    {"rid": "1", "start": u + 1.6, "end": u + 2.2, "kind": "text", "text": "刷新后首绘"}]})
+time.sleep(2.6)  # 让核对窗口越过 u+2.2，结束前完整覆盖两段记录
+_, a5 = req("POST", "/api/audit/end")
+sessions = a5["screen_page_sessions"]
+check("两次页面会话都被记录", set(sessions) == {"ps-old", "ps-new"})
+check("刷新缺口留作待查", any(t["kind"] == "pending" for t in a5["timeline"]))
+check("刷新后新会话记录正常上屏",
+      any(t["kind"] == "text" and t["text"] == "刷新后首绘" for t in a5["timeline"]))
+
+# 14. 预取通告进行中的核对；结束后不再通告
+req("POST", "/api/reset")
+req("POST", "/api/broadcast/start")
+_, pf0 = req("GET", "/api/prefetch")
+check("无核对时预取 audit 为空", pf0["audit"] is None)
+_, a6 = req("POST", "/api/audit/start")
+_, pf1 = req("GET", "/api/prefetch")
+check("预取通告进行中的核对", pf1["audit"] and pf1["audit"]["audit_id"] == a6["audit_id"]
+      and pf1["audit"]["ended_at"] is None)
+req("POST", "/api/audit/end")
+_, pf2 = req("GET", "/api/prefetch")
+check("核对结束后预取不再通告", pf2["audit"] is None)
 req("POST", "/api/reset")
 
 print("== " + ("全部通过" if not FAILED else f"{len(FAILED)} 项失败: {FAILED}") + " ==")
