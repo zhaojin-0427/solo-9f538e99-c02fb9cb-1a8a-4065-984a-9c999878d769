@@ -1,4 +1,4 @@
-# 会场字幕投屏系统：导播页 + 独立投屏页
+# 会场字幕投屏系统：导播页 + 独立投屏页 + 上屏核对
 services:
   web:
     build: ./app
@@ -23,3 +23,26 @@ services:
     volumes:
       - ./tests:/tests:ro
     command: ["python", "-I", "/tests/smoke_test.py", "http://web:8000"]
+
+  # 上屏核对 API 端到端测试：
+  # docker compose --profile test up --build --abort-on-container-exit check
+  check:
+    image: subtitle-director-web
+    build: ./app
+    profiles: ["test"]
+    depends_on:
+      web:
+        condition: service_healthy
+    volumes:
+      - ./tests:/tests:ro
+    command: ["python", "-I", "/tests/check_test.py", "http://web:8000"]
+
+  # 投屏端纯逻辑测试（缓存/许可 + 绘制记录/时间线合并）：
+  # docker compose --profile test run --rm node-check
+  node-check:
+    image: node:22-bookworm-slim
+    profiles: ["test"]
+    volumes:
+      - ./:/workspace:ro
+    working_dir: /workspace
+    command: ["sh", "-c", "node tests/screen_logic_test.js && node tests/record_logic_test.js"]

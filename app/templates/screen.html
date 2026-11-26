@@ -27,6 +27,13 @@
   #hud .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 4px; }
   #hud .on  { background: #2ecc40; } #hud .off { background: #ff4136; }
   #hud button { font: 12px monospace; margin-left: 6px; cursor: pointer; }
+  #recHud {
+    position: fixed; bottom: 8px; right: 10px; z-index: 10;
+    font: 12px/1.6 monospace; color: #9cf; text-align: right;
+    background: rgba(0,0,0,.35); padding: 2px 8px; border-radius: 6px;
+  }
+  #recHud .rdot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:4px; }
+  #recHud .ron { background:#2ecc40; } #recHud .roff { background:#ff851b; }
   #debug {
     position: fixed; top: 8px; left: 10px; z-index: 10; max-width: 44vw;
     font: 12px/1.5 monospace; color: #9f9; white-space: pre-wrap; display: none;
@@ -39,7 +46,11 @@
 <div id="hud">
   <span><span id="dot" class="dot on"></span><span id="connText">在线</span></span>
   <button id="btnNet">模拟掉线</button>
+  <button id="btnFlush">立即补报</button>
   <button id="btnDebug">调试</button>
+</div>
+<div id="recHud" data-pending="0" data-page-id="">
+  <span id="recDot" class="rdot ron"></span><span id="recText">核对记录初始化…</span>
 </div>
 <div id="debug"></div>
 
@@ -48,17 +59,32 @@
 (function () {
   "use strict";
   var player = ScreenLogic.createPlayer();
+  // 每次打开/刷新投屏页都是一次全新的记录会话（新 pageId、空 outbox）。
+  var recorder = ScreenLogic.createFrameRecorder();
   var clockOffset = 0;          // 服务器时钟 - 本地时钟
   var simulatedOffline = false; // 网页模拟掉线：完全停止请求
   var lastFetchOk = true;
+  var lastReportOk = true;
+  var flushing = false;
+  var reportedTotal = 0;
+
+  // 调试 / 自动化钩子
+  window.__player = player;
+  window.__recorder = recorder;
 
   var elSub = document.getElementById("subtitle");
   var elStandby = document.getElementById("standby");
   var elDot = document.getElementById("dot");
   var elConn = document.getElementById("connText");
   var elDebug = document.getElementById("debug");
+  var elRecHud = document.getElementById("recHud");
+  var elRecDot = document.getElementById("recDot");
+  var elRecText = document.getElementById("recText");
   var btnNet = document.getElementById("btnNet");
+  var btnFlush = document.getElementById("btnFlush");
   var btnDebug = document.getElementById("btnDebug");
+
+  elRecHud.setAttribute("data-page-id", recorder.pageId);
 
   function serverNow() { return Date.now() / 1000 + clockOffset; }
 
@@ -75,19 +101,78 @@
     }).catch(function () { lastFetchOk = false; });
   }
 
+  /* 把闭合的绘制记录上报；成功后才从 outbox 移除。
+   * 掉线时不调用（或请求失败），记录持续保留，重连后整批补报。 */
+  function flushRecords() {
+    if (simulatedOffline || flushing) return Promise.resolve();
+    var batch = ScreenLogic.takeBatch(recorder, 500);
+    if (!batch.length) return Promise.resolve();
+    flushing = true;
+
+    function postBatch() {
+      var items = batch.map(function (r) {
+        var item = {
+          cid: r.cid, seq: r.seq, page_id: r.page_id,
+          t0: r.start, t1: r.end,
+          text: r.blank ? null : r.text,
+          blank: !!r.blank
+        };
+        // 同时给开播相对秒，服务端优先使用
+        if (player.broadcastStart !== null && player.broadcastStart !== undefined) {
+          item.start = r.start - player.broadcastStart;
+          item.end = r.end - player.broadcastStart;
+        }
+        return item;
+      });
+      return fetch("/api/records", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ page_id: recorder.pageId, records: items })
+      }).then(function (resp) {
+        if (!resp.ok) throw new Error("report " + resp.status);
+        return resp.json();
+      }).then(function () {
+        ScreenLogic.ackRecords(recorder, batch.map(function (r) { return r.cid; }));
+        reportedTotal += batch.length;
+        lastReportOk = true;
+        if (ScreenLogic.pendingCount(recorder) > 0) {
+          batch = ScreenLogic.takeBatch(recorder, 500);
+          return postBatch(); // 积压较多时连续补报
+        }
+      });
+    }
+
+    return postBatch().catch(function () {
+      lastReportOk = false; // 保留 outbox，下个周期/重连后重传
+    }).then(function () { flushing = false; });
+  }
+
   function render() {
-    var cur = ScreenLogic.currentSubtitle(player, serverNow());
-    elSub.textContent = cur ? cur.text : "";
+    var now = serverNow();
+    var cur = ScreenLogic.currentSubtitle(player, now);
+    var shownText = cur ? cur.text : "";
+    elSub.textContent = shownText;
     elStandby.style.display = (player.broadcastStart === null) ? "flex" : "none";
+
+    // 每次渲染都是一次绘制：用“本次实际显示的文字（或空串=空屏）”记录。
+    // drawFrame 内部把上一次绘制到本次绘制之间记为前一帧画面。
+    ScreenLogic.drawFrame(recorder, shownText, now);
 
     var online = !simulatedOffline && lastFetchOk;
     elDot.className = "dot " + (online ? "on" : "off");
     elConn.textContent = simulatedOffline ? "模拟掉线" : (lastFetchOk ? "在线" : "连接失败");
 
+    var pending = ScreenLogic.pendingCount(recorder);
+    elRecHud.setAttribute("data-pending", String(pending));
+    elRecDot.className = "rdot " + ((!simulatedOffline && lastReportOk) ? "ron" : "roff");
+    elRecText.textContent = "核对记录 本页" + recorder.all.length + " 段 · 待报 " + pending +
+      " · 已报 " + reportedTotal + (simulatedOffline ? "（掉线记录中）" : "");
+
     if (elDebug.style.display !== "none") {
-      var now = serverNow();
       var lines = [
+        "pageId: " + recorder.pageId,
         "elapsed: " + (player.broadcastStart === null ? "-" : (now - player.broadcastStart).toFixed(1) + "s"),
+        "recorder: all=" + recorder.all.length + " outbox=" + recorder.outbox.length,
         "cache:"
       ];
       player.cache.forEach(function (s, id) {
@@ -102,14 +187,24 @@
   btnNet.onclick = function () {
     simulatedOffline = !simulatedOffline;
     btnNet.textContent = simulatedOffline ? "模拟重连" : "模拟掉线";
-    if (!simulatedOffline) prefetch(); // 重连：立即重新预取
+    // 立即反馈连接状态（render 每 100ms 也会对账）
+    elDot.className = "dot " + (simulatedOffline ? "off" : "on");
+    elConn.textContent = simulatedOffline ? "模拟掉线" : "在线";
+    if (!simulatedOffline) {
+      lastFetchOk = true;
+      prefetch();     // 重连：立即重新预取
+      flushRecords();  // 重连：立即补报掉线期间积压的记录
+    }
   };
+  btnFlush.onclick = function () { flushRecords(); };
   btnDebug.onclick = function () {
     elDebug.style.display = (elDebug.style.display === "none") ? "block" : "none";
   };
 
-  setInterval(prefetch, 1000); // 在线时持续预取未来 5 秒字幕
+  setInterval(prefetch, 1000);     // 在线时持续预取未来 5 秒字幕
+  setInterval(flushRecords, 1000); // 在线时每秒上报核对记录
   setInterval(render, 100);
+  render(); // 立即完成本页首次绘制并锚定记录起点
   prefetch();
 })();
 </script>

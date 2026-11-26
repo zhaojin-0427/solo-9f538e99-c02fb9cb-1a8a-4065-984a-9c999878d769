@@ -25,6 +25,36 @@
   #events { margin-top: 18px; font: 12px/1.7 monospace; color: #555; }
   #events div { border-bottom: 1px dashed #eee; }
   a { color: #36c; }
+
+  .check-panel { margin-top: 22px; border-top: 2px solid #333; padding-top: 12px; }
+  .check-panel h2 { font-size: 17px; margin: 0 0 8px; }
+  .check-summary { display: flex; gap: 10px; flex-wrap: wrap; margin: 8px 0; }
+  .stat { padding: 6px 12px; border-radius: 8px; font-size: 13px; background: #f4f4f4; }
+  .stat b { font-size: 16px; }
+  .stat.s-text  { background: #dff5df; }
+  .stat.s-blank { background: #e6ecff; }
+  .stat.s-unk   { background: #ffe3e0; }
+  .timeline-bar { display: flex; width: 100%; height: 34px; border: 1px solid #bbb;
+                  border-radius: 6px; overflow: hidden; margin: 6px 0 10px; background: #fff; }
+  .tl-block { height: 100%; box-sizing: border-box; border-right: 1px solid rgba(0,0,0,.15);
+              overflow: hidden; white-space: nowrap; font: 11px/34px monospace; color: #123;
+              padding: 0 4px; cursor: default; }
+  .tl-block:last-child { border-right: none; }
+  .tl-text  { background: #9be08f; }
+  .tl-blank { background: #b9c8ff; }
+  .tl-unknown { background: repeating-linear-gradient(45deg,#ffc4bd,#ffc4bd 8px,#ffe3e0 8px,#ffe3e0 16px); }
+  table.check-table td.kind, table.check-table th.kind { width: 130px; }
+  .k-text  { background: #d4f5d4; }
+  .k-blank { background: #e0e7ff; }
+  .k-unknown { background: #ffd9d6; }
+  .mini { font-size: 12px; color: #666; }
+  #checkErr { color: #c00; font-size: 13px; }
+  .lines-grid { margin-top: 10px; font-size: 13px; }
+  .lines-grid .ln { display: inline-block; margin: 3px 6px 3px 0; padding: 3px 9px;
+                    border-radius: 12px; border: 1px solid #ccc; }
+  .ln.seen { background: #dff5df; border-color: #8c8; }
+  .ln.miss { background: #f3f3f3; color: #999; }
+  select { font-size: 13px; padding: 3px; }
 </style>
 </head>
 <body>
@@ -53,6 +83,32 @@
   <tbody id="rows"></tbody>
 </table>
 
+<section id="checkPanel" class="check-panel">
+  <h2>上屏核对 <span class="mini">（会后补字幕用：核对哪些台词确实上过屏）</span></h2>
+  <div class="bar">
+    <span id="checkPill" class="pill gray">未开始核对</span>
+    <span id="recPill" class="pill gray">投屏上报未知</span>
+    <button id="btnCheckStart">开始核对</button>
+    <button id="btnCheckEnd" disabled>结束核对</button>
+    <label class="mini">历史核对
+      <select id="checkHistory"><option value="">最新一次</option></select>
+    </label>
+    <span id="checkErr"></span>
+  </div>
+
+  <div id="checkEmpty" class="mini">开播后点「开始核对」；可在投屏掉线时直接「结束核对」并立即查看结果，重连后的晚到记录会自动补入待查时段。</div>
+
+  <div id="checkResult" style="display:none">
+    <div class="check-summary" id="checkStats"></div>
+    <div class="timeline-bar" id="checkBar" role="img" aria-label="核对时间线"></div>
+    <table class="check-table">
+      <thead><tr><th>时间(开播后秒)</th><th class="kind">判定</th><th>画面文字 / 说明</th></tr></thead>
+      <tbody id="checkRows"></tbody>
+    </table>
+    <div class="lines-grid" id="lineReport"></div>
+  </div>
+</section>
+
 <div id="events"></div>
 
 <script>
@@ -64,6 +120,22 @@
   var elScreen = document.getElementById("screen");
   var elEvents = document.getElementById("events");
   var btnStart = document.getElementById("btnStart");
+
+  // ---- 上屏核对 ----
+  var elCheckPill = document.getElementById("checkPill");
+  var elRecPill = document.getElementById("recPill");
+  var btnCheckStart = document.getElementById("btnCheckStart");
+  var btnCheckEnd = document.getElementById("btnCheckEnd");
+  var elCheckErr = document.getElementById("checkErr");
+  var elCheckEmpty = document.getElementById("checkEmpty");
+  var elCheckResult = document.getElementById("checkResult");
+  var elCheckStats = document.getElementById("checkStats");
+  var elCheckBar = document.getElementById("checkBar");
+  var elCheckRows = document.getElementById("checkRows");
+  var elLineReport = document.getElementById("lineReport");
+  var elHistory = document.getElementById("checkHistory");
+  var viewCheckId = null; // null = 最新/当前
+  var knownHistorySig = "";
 
   function post(url, body) {
     return fetch(url, {
@@ -88,6 +160,20 @@
       elScreen.textContent = st.screen_online ? "投屏在线" : "投屏离线";
       elScreen.className = "pill " + (st.screen_online ? "green" : "red");
       btnStart.disabled = st.started;
+
+      // 核对控件状态：开播后才能开始；结束不依赖投屏在线
+      btnCheckStart.disabled = !st.started || st.check_active;
+      btnCheckEnd.disabled = !st.check_active;
+      elCheckPill.textContent = st.check_active
+        ? ("核对中 #" + st.active_check_id + " · 已进行 " + st.check.elapsed_since_start.toFixed(0) + "s")
+        : "未开始核对";
+      elCheckPill.className = "pill " + (st.check_active ? "green" : "gray");
+      elRecPill.textContent = st.record_online
+        ? "记录上报在线"
+        : (st.last_record_ago === null ? "投屏尚未上报记录" : "记录上报离线 " + st.last_record_ago.toFixed(0) + "s");
+      elRecPill.className = "pill " + (st.record_online ? "green" : "red");
+
+      refreshCheck();
 
       elRows.innerHTML = st.subtitles.map(function (s) {
         var canRevoke = s.status === "scheduled" && !s.finished;
@@ -132,13 +218,130 @@
 
   document.getElementById("btnReset").onclick = function () {
     if (!confirm("重置将清空全部字幕与开播状态，确定？")) return;
-    post("/api/reset").then(refresh);
+    viewCheckId = null;
+    elHistory.value = "";
+    post("/api/reset").then(function () { renderCheck(null); refresh(); });
   };
 
   elRows.addEventListener("click", function (ev) {
     var id = ev.target.getAttribute("data-revoke");
     if (id) post("/api/subtitles/" + id + "/revoke").then(refresh);
   });
+
+  // ---------------- 核对面板 ----------------
+
+  function kindBadge(kind) {
+    if (kind === "text") return '<span class="badge k-text">实播文字</span>';
+    if (kind === "blank") return '<span class="badge k-blank">已确认空屏</span>';
+    return '<span class="badge k-unknown">待查时段</span>';
+  }
+
+  function fmtT(x) { return Number(x).toFixed(1); }
+
+  function renderCheck(d) {
+    if (!d) {
+      elCheckEmpty.style.display = "block";
+      elCheckResult.style.display = "none";
+      return;
+    }
+    elCheckEmpty.style.display = "none";
+    elCheckResult.style.display = "block";
+
+    var st = d.stats || {};
+    elCheckStats.innerHTML =
+      '<span class="stat">核对区间 <b>' + fmtT(d.start) + '–' + fmtT(d.end) + '</b> s</span>' +
+      '<span class="stat">总时长 <b>' + (st.duration || 0).toFixed(1) + '</b> s</span>' +
+      '<span class="stat s-text">实播文字 <b>' + (st.text || 0).toFixed(1) + '</b> s（' +
+        (st.text_segments || 0) + ' 段）</span>' +
+      '<span class="stat s-blank">已确认空屏 <b>' + (st.blank || 0).toFixed(1) + '</b> s</span>' +
+      '<span class="stat s-unk">待查时段 <b>' + (st.unknown || 0).toFixed(1) + '</b> s</span>' +
+      '<span class="stat">确认覆盖率 <b>' + Math.round((st.coverage || 0) * 100) + '%</b></span>' +
+      '<span class="mini">核对 #' + d.id + ' · ' + (d.active ? "进行中（每秒刷新，晚到记录会补入）"
+        : "已结束（晚到记录仍会自动补入待查时段）") + ' · 收到记录 ' + d.records_total + ' 条 · 投屏页实例 ' +
+        d.page_count + ' 个</span>';
+
+    // 比例条
+    var total = Math.max(0.0001, d.end - d.start);
+    elCheckBar.innerHTML = (d.timeline || []).map(function (seg) {
+      var w = Math.max(0, (seg.end - seg.start) / total * 100);
+      var label = seg.kind === "text" ? escapeHtml(seg.text || "")
+        : (seg.kind === "blank" ? "空屏" : "待查");
+      var title = fmtT(seg.start) + "–" + fmtT(seg.end) + "s " +
+        (seg.kind === "text" ? seg.text : (seg.kind === "blank" ? "已确认空屏" : "待查时段"));
+      return '<div class="tl-block tl-' + seg.kind + '" style="width:' + w + '%" title="' +
+        escapeHtml(title) + '">' + (w > 6 ? label : "") + '</div>';
+    }).join("");
+
+    // 明细表
+    elCheckRows.innerHTML = (d.timeline || []).map(function (seg) {
+      var detail;
+      if (seg.kind === "text") detail = escapeHtml(seg.text || "");
+      else if (seg.kind === "blank") detail = "投屏无字幕画面（记录确认的空屏）";
+      else detail = "缺少相邻绘制记录：可能投屏页未打开、刷新中或记录尚未补报";
+      return '<tr data-kind="' + seg.kind + '" data-start="' + seg.start + '" data-end="' + seg.end + '">' +
+        '<td>' + fmtT(seg.start) + ' – ' + fmtT(seg.end) + ' s</td>' +
+        '<td class="kind">' + kindBadge(seg.kind) + '</td><td>' + detail + '</td></tr>';
+    }).join("") || '<tr><td colspan="3" class="mini">该区间长度为 0，等待数据…</td></tr>';
+
+    // 台词上屏对照
+    if (d.lines && d.lines.length) {
+      elLineReport.innerHTML = "<b>台词上屏对照：</b>" + d.lines.map(function (ln) {
+        return '<span class="ln ' + (ln.on_screen ? "seen" : "miss") + '" title="' +
+          ln.start + "–" + ln.end + 's">' + (ln.on_screen ? "✓ " : "✗ ") +
+          escapeHtml(ln.text) + (ln.on_screen ? "（已上屏）" : "（未见上屏记录）") + "</span>";
+      }).join("");
+    } else {
+      elLineReport.innerHTML = "";
+    }
+  }
+
+  function refreshCheck() {
+    var url = viewCheckId ? ("/api/checks/" + viewCheckId) : "/api/checks/current";
+    fetch(url).then(function (r) { return r.json(); }).then(function (d) {
+      renderCheck(d && d.id ? d : null);
+    }).catch(function () { /* 下秒重试 */ });
+
+    // 历史下拉（轻量列表，结构不变时不重建以免打断选择）
+    fetch("/api/checks").then(function (r) { return r.json(); }).then(function (all) {
+      var sig = (all.checks || []).map(function (c) { return c.id + ":" + c.status; }).join(",");
+      if (sig === knownHistorySig) return;
+      knownHistorySig = sig;
+      elHistory.innerHTML = '<option value="">最新一次</option>' + (all.checks || []).map(function (c) {
+        return '<option value="' + c.id + '">核对 #' + c.id + "（" +
+          (c.active ? "进行中" : "已结束") + "）</option>";
+      }).join("");
+      // 以当前正在查看的核对为准（新建瞬间 option 可能尚未存在）
+      elHistory.value = viewCheckId ? String(viewCheckId) : "";
+    }).catch(function () {});
+  }
+
+  btnCheckStart.onclick = function () {
+    elCheckErr.textContent = "";
+    post("/api/checks/start").then(function (r) {
+      if (!r.ok) { elCheckErr.textContent = r.body.error || "开始核对失败"; return; }
+      viewCheckId = r.body.id;
+      elHistory.value = String(r.body.id);
+      renderCheck(r.body);
+      refresh();
+    });
+  };
+
+  btnCheckEnd.onclick = function () {
+    elCheckErr.textContent = "";
+    // 不等待投屏：服务端立即结束并返回当前结果，缺口标待查
+    post("/api/checks/end", {}).then(function (r) {
+      if (!r.ok) { elCheckErr.textContent = r.body.error || "结束核对失败"; return; }
+      viewCheckId = r.body.id;
+      elHistory.value = String(r.body.id);
+      renderCheck(r.body); // 立即查看结果
+      refresh();
+    });
+  };
+
+  elHistory.onchange = function () {
+    viewCheckId = elHistory.value ? Number(elHistory.value) : null;
+    refreshCheck();
+  };
 
   setInterval(refresh, 1000);
   refresh();

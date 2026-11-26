@@ -1,0 +1,11 @@
+{
+  "name": "subtitle-director-check",
+  "version": "1.0.0",
+  "private": true,
+  "description": "会场字幕投屏 + 上屏核对（纯逻辑测试，无运行时 npm 依赖）",
+  "scripts": {
+    "test": "node tests/screen_logic_test.js && node tests/record_logic_test.js",
+    "test:screen": "node tests/screen_logic_test.js",
+    "test:record": "node tests/record_logic_test.js"
+  }
+}
